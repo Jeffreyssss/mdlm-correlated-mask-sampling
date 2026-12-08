@@ -1,0 +1,5 @@
+{
+  "seed": 42, "rank": 4, "alpha": 4, "sequence_length": 128,
+  "records": 4, "repeats": 4, "reference_draws": 8, "timesteps": [0.5], "k": 4,
+  "multipliers": [0.25, 0.5, 1, 2, 4, 16]
+}

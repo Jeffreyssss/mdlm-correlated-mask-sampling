@@ -1,0 +1,24 @@
+{
+  "seed": 42,
+  "rank": 4,
+  "alpha": 4,
+  "sequence_length": 128,
+  "counts": {
+    "train": 4096,
+    "validation": 64,
+    "test": 64
+  },
+  "steps": 1000,
+  "expected_batch_size": 32,
+  "clip": 0.25,
+  "delta": 1e-05,
+  "optimizer": "sgd",
+  "lr": 0.01,
+  "gpt2_lr": 0.001,
+  "schedule": "constant",
+  "eval_every": 100,
+  "eval_draws": 32,
+  "checkpoint_every": 100,
+  "target_epsilon": 6.0,
+  "evaluate_test": false
+}
