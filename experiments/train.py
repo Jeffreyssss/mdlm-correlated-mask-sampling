@@ -45,7 +45,7 @@ def run(config, method, device, data_dir, out, resume=False, stop_after=None, ev
     k = config.get("mask_count", defaults_k) if family == "mdlm" else 1
     steps, seed = config["steps"], config["seed"]
     model, tokenizer, named, mask_id = setup_model(device, config, family)
-    splits = load_splits(tokenizer,data_dir,config["sequence_length"],config["counts"],seed)
+    splits = load_splits(tokenizer,data_dir,config["sequence_length"],config["counts"],config.get("data_seed",seed))
     population = splits["train"]
     if config.get("warm_up_steps"):
         if mask_id is None:

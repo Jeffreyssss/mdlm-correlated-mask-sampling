@@ -13,7 +13,7 @@ question.
 ## Setup
 
 Use Python 3.9 or later and install `requirements.txt` in a project environment.
-Install `datasets==3.6.0` for the WikiText-103 workflow. The model loader
+It includes `datasets` for the WikiText-103 workflow. The model loader
 retrieves `kuleshov-group/mdlm-owt` and the GPT-2 tokenizer from pinned public
 revisions. The autoregressive reference uses GPT-2 small. See `src/model.py`
 for the revision identifiers. Pretrained weights are acquired by the loader.
@@ -31,9 +31,16 @@ supply a directory with `train/`, `validation/`, `test/`, and, if needed,
 disjoint splits. Smoke runs can use distinct public Gutenberg titles for the
 splits. Use the same files for comparable models. Preparation tokenizes with
 GPT-2, makes nonoverlapping unpadded blocks within each document, removes exact
-duplicate token blocks across splits, and selects the configured number by
-deterministic file order and within-document position. WikiText uses the upstream
-split and top-level article headings. The dataset revision is pinned in `src/data.py`. Record the reported token-block
+duplicate token blocks across splits, and selects the configured number
+round-robin over a seeded document order. Each pass takes one unused, randomly
+positioned block from every document that still has one, so records span as
+many documents as the split allows, and a smaller count is a prefix of a larger
+one. The order follows `seed`, or `data_seed` when set, which keeps the data
+fixed while other seeds vary. WikiText uses the upstream splits with top-level
+article headings as document boundaries and reads articles on demand. It has no
+calibration split, so every tenth upstream train article is reserved for
+`calibration` and never offered to `train`. The dataset revision is pinned in
+`src/data.py`. Record the reported token-block
 hash for formal comparisons. The training privacy unit is
 one already prepared token block. Documents and users can contribute multiple
 blocks.
@@ -51,6 +58,8 @@ python -m experiments.analysis --part both --config configs/analysis-smoke.json 
 python -m experiments.analysis --part 1 --config configs/analysis-smoke.json --device cpu --out results/part1
 python -m experiments.analysis --part 2 --config configs/analysis-smoke.json --device cpu --out results/part2
 python -m experiments.report --clipping results/gradient/part2/t-0.5.json --out results/clipping-figure
+python -m experiments.report --estimation results/gradient --out results/estimation-table
+python -m experiments.thresholds --run results/gradient --multipliers 1 1.5 2 3 --out results/gradient-thresholds
 python -m experiments.diagnostics --config configs/analysis-smoke.json --devices cpu --out results/numerics
 python -m experiments.train --config configs/train-smoke.json --method mdlm_public --device cpu --out results/public
 python -m experiments.train --config configs/train-smoke.json --method mdlm_dp_k1 --device cpu --out results/private
@@ -63,15 +72,62 @@ variance decomposition, mask covariance, gradient covariance, norm statistics,
 and leave-one-record-out contrasts. It accumulates empirical references in
 float64. The reference is a Monte Carlo estimate.
 
+Single-mask gradients are heavy-tailed. The 99th percentile of the norm is two
+to four times the record's median, yet rare masks give a gradient hundreds of
+times larger at an ordinary loss value. In the formal runs at timesteps 0.25
+to 0.75, with 131,072 draws per timestep, the 99.9th percentile is 29 to 76
+times the median at initialization and 5 to 11 times after warm-up, the
+largest draws are 550 to 1,070 times it, and the largest 0.1% of draws carry
+86 to 93% of the summed squared relative norm. In the cases examined most of
+such a gradient lies in the first two attention blocks, and float64 reproduces
+it. A few such draws carry most of the unclipped variance and can move a
+512-draw reference by its own norm, so unclipped means have wide intervals and
+the split distance need not fall as `1/sqrt(draws)`.
+`experiments.report --estimation` therefore adds record medians to the Part 1
+table: the per-record variance ratio, the within-pair gradient correlation, and
+the share of records with unreliable references. It also writes the tail of
+the single-mask norm relative to the record median as `tails.csv` and
+`tails.pdf`, from every reference draw when the run saved them.
+
 Part 2 uses the same full-vector estimates for clipped-reference squared error,
-total bias, estimator-dependent bias, shared bias, and clipping rates. The bias
-decomposition is vector-valued. Its squared-norm identity includes the reported
-cross term. Relative thresholds multiply the median pooled-reference norm in
+squared total bias, squared estimator-dependent bias, squared shared bias, and
+clipping rates. Every squared quantity is an inner product between distinct
+repeats and between the two reference streams, so Monte Carlo noise in the
+estimates or in the reference does not inflate it. The squared norm of a sample
+mean would carry a `tr(Cov)/R` floor that is larger for the higher-variance
+estimator; that removed term is reported as `noise_floor`. The estimates are
+unbiased for the target `E[clip(reference stream)]` and can be negative. The
+unclipped row is a control whose squared biases are zero in expectation. The
+decomposition `total = estimator + shared + cross` is vector-valued and holds
+exactly with the reported cross term. Relative thresholds multiply the median pooled-reference norm in
 each condition. Compared methods share the same absolute cutoff. Joint execution
-streams raw gradients by record and saves metrics, so a new threshold needs a
-new gradient pass. Configure timesteps, counts, seed, strategy, even correlated
+streams raw gradients by record and saves metrics. Part 2 also saves `t-*.npz`
+with each record's Gram matrix of the estimates and their products with the two
+reference streams. Clipping only rescales a vector, so these determine every
+Part 2 metric at any threshold without a new gradient pass.
+`experiments.thresholds` recomputes the tables from that file for a new
+threshold grid, for the reference means over a saved prefix of the draws
+(`--reference-draws`), or for the records whose two reference streams agree
+(`--max-split-distance`). It adds the median paired difference and the share of
+records where the correlated estimator is lower, which a few extreme records
+cannot move. Three quantities need no reference. `signal_squared` and
+`variance` estimate `||E[clip(estimate)]||^2` and `tr Cov(clip(estimate))`.
+`expected_difference_squared` estimates `||E[clip(correlated)] -
+E[clip(independent)]||^2`, the squared difference of the two
+estimator-dependent bias vectors, from products between distinct repeats. The
+file also holds the norm of every reference draw. Each run saves the analysed
+adapter as `adapter.pt`. Progress is printed
+per record. Configure timesteps, counts, seed, strategy, even correlated
 mask counts, and thresholds in JSON. Setting `warm_up_steps` and
-`calibration_records` uses a disjoint public split. Optionally set
+`calibration_records` uses a disjoint public split.
+`configs/analysis-intermediate-warm.json` repeats the intermediate analysis
+after 2,000 public warm-up steps, where about a fifth of the squared gradient
+lies in the LoRA `A` matrices; at initialization that share is zero because `B`
+is zero. The formal presets use a seed, records, and masks disjoint from the
+intermediate runs that fixed their protocol: `analysis-formal.json` and
+`analysis-formal-warm.json` for timesteps 0.25, 0.5, and 0.75, and the two
+`-edge` presets for 0.1 and 0.9 on the first 64 of the same records, the warm
+one loading `results/formal-warm/adapter.pt`. Optionally set
 `initial_adapter` to a user-supplied tensor-only PyTorch mapping from trainable
 parameter names to tensors. The default regenerates a matched seeded
 initialization; rank and alpha are configurable.
