@@ -150,6 +150,10 @@ updates, and the fraction of sampled records clipped across the run. Add
 `--check-matched` to a training report for one cohort to verify the two
 K=4 samplers at each common threshold, plus the K=1 controls when supplied.
 This check uses an absolute tolerance of 0.002 for achieved epsilon.
+New runs log validation loss before the first update. The training report
+shows update-loop and validation time separately alongside total training
+time. Runs resumed from older checkpoints leave the timing breakdown blank
+when the earlier portion was unmeasured.
 Run the common clipping grid using separate configs and directories, then select from
 public validation loss with `experiments.report --training ... --select-validation`.
 Resume each selected checkpoint with `--evaluate-test` to produce held-out

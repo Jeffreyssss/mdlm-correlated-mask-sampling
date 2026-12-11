@@ -110,14 +110,15 @@ def training(files,out,select_validation=False,check_matched=False):
     def validation(r):
         return next(s["validation_loss"] for s in reversed(r["history"]) if "validation_loss" in s)
 
+    selected_rows = []
     if select_validation:
         groups = {}
         for file, r in zip(files, runs):
             key = comparison(r), r["method"], r["identity"]["config"].get("target_epsilon"), r["delta"]
             if key not in groups or validation(r) < validation(groups[key][1]):
                 groups[key] = file, r
-        table(out/"selected.csv", [dict(file=str(file),method=r["method"],validation_loss=validation(r),
-                                        clip=r["identity"]["config"]["clip"]) for file,r in groups.values()])
+        selected_rows = [dict(file=str(file),method=r["method"],validation_loss=validation(r),
+                              clip=r["identity"]["config"]["clip"]) for file,r in groups.values()]
         runs = [r for _,r in groups.values()]
     baselines={}
     for r in runs:
@@ -125,6 +126,9 @@ def training(files,out,select_validation=False,check_matched=False):
             if comparison(r) in baselines:
                 raise ValueError("Supply a single non-private control per model and evaluation protocol")
             baselines[comparison(r)]=r["held_out_loss"]
+    out.mkdir(parents=True,exist_ok=False)
+    if select_validation:
+        table(out/"selected.csv", selected_rows)
     rows=[]
     fig,ax=plt.subplots(layout="constrained")
     for r in runs:
@@ -134,7 +138,8 @@ def training(files,out,select_validation=False,check_matched=False):
             gpu_models = [None] if r["identity"]["device"].split(":")[0] == "cuda" else []
         rows.append({k:r[k] for k in ("method","held_out_loss","epsilon","delta","noise_multiplier","sample_rate",
                                       "gradient_evaluations","training_seconds")} | statistics[id(r)] |
-                    dict(training_gpu_models="; ".join(model or "unknown" for model in gpu_models),
+                    dict(update_seconds=r.get("update_seconds"),validation_seconds=r.get("validation_seconds"),
+                         training_gpu_models="; ".join(model or "unknown" for model in gpu_models),
                          test_gpu_model=r.get("test_gpu_model"),
                          clip=r["identity"]["config"]["clip"],dp_gap=r["held_out_loss"]-baseline
                          if r["private_mechanism"] and baseline is not None and r["held_out_loss"] is not None else None))
@@ -250,10 +255,11 @@ if __name__=="__main__":
     args=parser.parse_args()
     if args.check_matched and not args.training:
         parser.error("--check-matched requires --training")
-    args.out.mkdir(parents=True,exist_ok=False)
     if args.training:
         training(args.training,args.out,args.select_validation,args.check_matched)
-    elif args.estimation:
-        estimation(args.estimation,args.out)
     else:
-        clipping(args.clipping,args.out)
+        args.out.mkdir(parents=True,exist_ok=False)
+        if args.estimation:
+            estimation(args.estimation,args.out)
+        else:
+            clipping(args.clipping,args.out)
