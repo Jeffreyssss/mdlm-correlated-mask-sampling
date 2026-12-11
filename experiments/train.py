@@ -80,7 +80,10 @@ def run(config, method, device, data_dir, out, resume=False, stop_after=None, ev
                            revision=REVISION if family=="mdlm" else TOKENIZER_REVISION,
                            data_sha256=hashlib.sha256(json.dumps(splits).encode()).hexdigest())
     history, completed, elapsed = [],0,0.
+    gpu_model = torch.cuda.get_device_name(device) if device.type == "cuda" else None
+    training_gpu_models = []
     checkpoint = out/"checkpoint.pt"
+    report = out/"training.json"
     if resume:
         state = torch.load(checkpoint,map_location="cpu",weights_only=True)
         if state["identity"] != config_identity:
@@ -94,12 +97,16 @@ def run(config, method, device, data_dir, out, resume=False, stop_after=None, ev
         sampler.set_state(state["sampler"])
         noise.set_state(state["noise"])
         history,completed,elapsed = state["history"],state["completed"],state["elapsed"]
+        training_gpu_models = state.get(
+            "training_gpu_models", [None] if completed and device.type == "cuda" else []
+        )
     else:
         out.mkdir(parents=True,exist_ok=False)
     zero = torch.zeros(sum(p.numel() for p in params),device=device)
-    initial = [p.detach().clone() for p in params]
     frozen = {n:p._version for n,p in model.named_parameters() if not p.requires_grad}
     end_step = steps if stop_after is None else min(stop_after, steps)
+    if completed < end_step and gpu_model is not None and gpu_model not in training_gpu_models:
+        training_gpu_models.append(gpu_model)
     start = perf_counter()
     for step in range(completed,end_step):
         selected = poisson_indices(len(population),q,sampler)
@@ -139,23 +146,35 @@ def run(config, method, device, data_dir, out, resume=False, stop_after=None, ev
             torch.save(dict(identity=config_identity,adapters={n:p.detach().cpu() for n,p in named.items()},
                             optimizer=optimizer.state_dict(), schedule=schedule.state_dict(),
                             accountant_history=accountant.history, sampler=sampler.get_state(), noise=noise.get_state(),
+                            training_gpu_models=training_gpu_models,
                             history=history,completed=step+1,elapsed=elapsed+perf_counter()-start),temp)
             temp.replace(checkpoint)
     synchronize(device)
     assert all(p._version==frozen[n] and p.grad is None for n,p in model.named_parameters() if n in frozen)
     if end_step < steps:
         return None
-    training_seconds = elapsed + perf_counter()-start
+    training_seconds = elapsed
+    if completed < steps:
+        training_seconds += perf_counter()-start
+    elif report.exists():
+        try:
+            previous = json.loads(report.read_text())
+        except json.JSONDecodeError:
+            previous = {}
+        if previous.get("identity") == config_identity:
+            training_seconds = previous.get("training_seconds", elapsed)
     held_out = (evaluate(model,splits["test"],mask_id,device,config["eval_draws"],seed+91)
                 if evaluate_test or config.get("evaluate_test", True) else None)
     result = dict(method=method,identity=config_identity,private_mechanism=private,training_seconds=training_seconds,
-                  parameter_count=zero.numel(),adapter_changed=any(not torch.equal(x,p) for x,p in zip(initial,params)),
+                  training_gpu_models=training_gpu_models,
+                  test_gpu_model=gpu_model if held_out is not None else None,
+                  parameter_count=zero.numel(),adapter_changed=adapter_digest(named) != adapter_hash,
                   held_out_loss=held_out,
-                  sample_rate=q,expected_batch_size=expected_batch,noise_multiplier=sigma,delta=config["delta"],
+                  mask_count=k,sample_rate=q,expected_batch_size=expected_batch,noise_multiplier=sigma,delta=config["delta"],
                   epsilon=float(accountant.get_epsilon(config["delta"])) if private else None,
                   accounted_updates=len(accountant) and sum(x[2] for x in accountant.history) if private else 0,
                   history=history,gradient_evaluations=sum(row["gradient_evaluations"] for row in history))
-    (out/"training.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+    report.write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
     return result
 
 

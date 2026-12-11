@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 
 import matplotlib
@@ -20,8 +21,87 @@ def table(path, rows):
         writer.writerows(rows)
 
 
-def training(files,out,select_validation=False):
+MATCHED_MASK_COUNTS = {
+    "mdlm_dp_k1": 1, "mdlm_dp_independent": 4, "mdlm_dp_correlated": 4, "mdlm_dp_compute": 1,
+}
+
+
+def training_statistics(run):
+    config = run["identity"]["config"]
+    method = run["method"]
+    expected_masks = MATCHED_MASK_COUNTS.get(method)
+    rows = run["history"]
+    sampled = sum(row["sampled_records"] for row in rows)
+    clipped = sum(row["clipped_records"] for row in rows) if run["private_mechanism"] else None
+    mask_count = run.get("mask_count")
+    if mask_count is None:
+        mask_count = config.get("mask_count", expected_masks or 1) if method.startswith("mdlm_") else 1
+    if expected_masks is not None and mask_count != expected_masks:
+        raise ValueError(f"{method}: mask_count={mask_count}, expected {expected_masks}")
+    if run["gradient_evaluations"] != sampled * mask_count:
+        raise ValueError(f"{method}: gradient_evaluations does not match sampled_records × mask_count")
+    return dict(mask_count=mask_count, expected_batch_size=run["expected_batch_size"],
+                accounted_updates=run["accounted_updates"], sampled_records=sampled,
+                clipped_records=clipped, clipping_rate=clipped / sampled if clipped is not None and sampled else None)
+
+
+def validate_matched_training(runs):
+    """Check a cohort of MDLM runs at each supplied clipping threshold."""
+    by_clip = {}
+    for run in runs:
+        method = run["method"]
+        if method not in MATCHED_MASK_COUNTS:
+            continue
+        clip = run["identity"]["config"]["clip"]
+        group = by_clip.setdefault(clip, {})
+        if method in group:
+            raise ValueError(f"C={clip}: multiple {method} runs. Pass one cohort at a time")
+        group[method] = run
+    if not by_clip:
+        raise ValueError("Supply MDLM private runs for matched comparison")
+
+    for clip, group in by_clip.items():
+        missing = {"mdlm_dp_independent", "mdlm_dp_correlated"} - group.keys()
+        if "mdlm_dp_compute" in group and "mdlm_dp_k1" not in group:
+            missing.add("mdlm_dp_k1")
+        if missing:
+            raise ValueError(f"C={clip}: missing {', '.join(sorted(missing))}")
+        reference = group["mdlm_dp_independent"]
+        for method, run in group.items():
+            identity, ref_identity = run["identity"], reference["identity"]
+            config, ref_config = identity["config"], ref_identity["config"]
+            differences = [
+                field for field in ("data_sha256", "adapter_sha256", "model", "revision", "device")
+                if identity.get(field) != ref_identity.get(field)
+            ]
+            differences.extend(
+                field for field in ("seed", "steps", "eval_draws", "optimizer", "lr", "schedule", "rank", "alpha")
+                if config.get(field) != ref_config.get(field)
+            )
+            multiplier = 4 if method == "mdlm_dp_compute" else 1
+            for field in ("sample_rate", "expected_batch_size"):
+                if not math.isclose(run[field], multiplier * reference[field], rel_tol=1e-9):
+                    differences.append(field)
+            if multiplier == 1 and run["noise_multiplier"] != reference["noise_multiplier"]:
+                differences.append("noise_multiplier")
+            if multiplier == 4 and config.get("target_epsilon") is None:
+                differences.append("target_epsilon")
+            if run["delta"] != reference["delta"]:
+                differences.append("delta")
+            epsilon, reference_epsilon = run["epsilon"], reference["epsilon"]
+            if epsilon is None or reference_epsilon is None or abs(epsilon - reference_epsilon) > .002:
+                differences.append("epsilon (absolute tolerance 0.002)")
+            if run["accounted_updates"] != config["steps"]:
+                differences.append("accounted_updates")
+            if differences:
+                raise ValueError(f"C={clip}: {method} versus mdlm_dp_independent: " + ", ".join(differences))
+
+
+def training(files,out,select_validation=False,check_matched=False):
     runs = [json.loads(p.read_text()) for p in files]
+    statistics = {id(run): training_statistics(run) for run in runs}
+    if check_matched:
+        validate_matched_training(runs)
     def comparison(r):
         return (r["method"].split("_")[0],r["identity"]["data_sha256"],
                 r["identity"]["config"]["seed"],r["identity"]["config"]["steps"],
@@ -49,9 +129,14 @@ def training(files,out,select_validation=False):
     fig,ax=plt.subplots(layout="constrained")
     for r in runs:
         baseline=baselines.get(comparison(r))
+        gpu_models = r.get("training_gpu_models")
+        if gpu_models is None:
+            gpu_models = [None] if r["identity"]["device"].split(":")[0] == "cuda" else []
         rows.append({k:r[k] for k in ("method","held_out_loss","epsilon","delta","noise_multiplier","sample_rate",
-                                      "gradient_evaluations","training_seconds")} |
-                    dict(clip=r["identity"]["config"]["clip"],dp_gap=r["held_out_loss"]-baseline
+                                      "gradient_evaluations","training_seconds")} | statistics[id(r)] |
+                    dict(training_gpu_models="; ".join(model or "unknown" for model in gpu_models),
+                         test_gpu_model=r.get("test_gpu_model"),
+                         clip=r["identity"]["config"]["clip"],dp_gap=r["held_out_loss"]-baseline
                          if r["private_mechanism"] and baseline is not None and r["held_out_loss"] is not None else None))
         curve=[(step["step"],step["validation_loss"]) for step in r["history"] if "validation_loss" in step]
         if curve:
@@ -160,10 +245,14 @@ if __name__=="__main__":
     group.add_argument("--clipping",type=Path)
     group.add_argument("--estimation",type=Path,help="analysis output directory holding part1/")
     parser.add_argument("--select-validation",action="store_true")
+    parser.add_argument("--check-matched", action="store_true",
+                        help="validate one cohort of MDLM private runs at each common clipping threshold")
     args=parser.parse_args()
+    if args.check_matched and not args.training:
+        parser.error("--check-matched requires --training")
     args.out.mkdir(parents=True,exist_ok=False)
     if args.training:
-        training(args.training,args.out,args.select_validation)
+        training(args.training,args.out,args.select_validation,args.check_matched)
     elif args.estimation:
         estimation(args.estimation,args.out)
     else:

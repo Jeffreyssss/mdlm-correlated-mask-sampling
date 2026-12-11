@@ -142,8 +142,15 @@ K-mask evaluation uses one backward for their mean.
 
 A training run writes metric JSON and an atomic state checkpoint. Continue
 with the same arguments plus `--resume`. Use `--stop-after STEP` to exercise
-interruption recovery. Formal presets defer final-test evaluation. Run the
-common clipping grid using separate configs and directories, then select from
+interruption recovery. CUDA runs record the GPU models used for training
+across resumed sessions and the GPU model used for the final test. The
+training report includes both fields. Formal presets defer final-test evaluation.
+The report also includes the actual mask count, expected batch size, accounted
+updates, and the fraction of sampled records clipped across the run. Add
+`--check-matched` to a training report for one cohort to verify the two
+K=4 samplers at each common threshold, plus the K=1 controls when supplied.
+This check uses an absolute tolerance of 0.002 for achieved epsilon.
+Run the common clipping grid using separate configs and directories, then select from
 public validation loss with `experiments.report --training ... --select-validation`.
 Resume each selected checkpoint with `--evaluate-test` to produce held-out
 metrics. The report calculates the DP gap against the corresponding seeded
