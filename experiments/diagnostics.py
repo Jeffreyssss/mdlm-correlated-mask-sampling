@@ -12,7 +12,7 @@ from src.setup import setup_model
 
 def check(config,data_dir,out,devices):
     model,tokenizer,named,mask_id=setup_model(torch.device("cpu"),config)
-    records=load_splits(tokenizer,data_dir,config["sequence_length"],{"test":1},config["seed"])
+    records=load_splits(tokenizer,data_dir,config["sequence_length"],{"test":1},config.get("data_seed",config["seed"]))
     tokens=torch.tensor(records["test"])
     rng=torch.Generator().manual_seed(config["seed"])
     time=torch.tensor([.5])

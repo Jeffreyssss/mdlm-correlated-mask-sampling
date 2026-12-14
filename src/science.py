@@ -59,27 +59,93 @@ def variance_terms(draws):
                 largest_mask_norm=float(np.linalg.norm(draws, axis=-1).max()))
 
 
-def clipping_metrics(estimates, reference, threshold):
-    def clipped(x):
-        if math.isinf(threshold):
-            return x
-        return x * np.minimum(1, threshold / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-30))
-    target = clipped(reference)
-    values = clipped(estimates)
-    estimator = values.mean(0) - target
-    shared = target - reference
-    return dict(mse=float(np.square(values-target).sum(-1).mean()),
-                total_bias=float(np.linalg.norm(estimator+shared)),
-                estimator_bias=float(np.linalg.norm(estimator)),
-                shared_bias=float(np.linalg.norm(shared)),
-                cross_term=float(2 * np.sum(estimator*shared)),
-                rate=float((np.linalg.norm(estimates,axis=-1)>threshold).mean()))
+def clipping_statistics(estimates, references):
+    """Inner products that determine every clipping metric at any threshold.
+
+    Clipping only rescales a vector, so the R x R Gram matrix of the estimates,
+    their products with the two references, and the three reference products
+    are sufficient. Storing them lets thresholds be applied offline.
+    """
+    first, second = references
+    return dict(gram=estimates @ estimates.T, first=estimates @ first, second=estimates @ second,
+                references=np.array([first @ first, second @ second, first @ second]))
+
+
+def clipping_metrics_from_statistics(statistics, threshold):
+    """Clipped-reference error and the squared bias decomposition for one record.
+
+    The estimates are R independent draws and the two references are
+    independent estimates of the same expected gradient. Every squared quantity
+    is an inner product between distinct repeats and between the two
+    references, so Monte Carlo noise in either does not inflate it: the squared
+    norm of a sample mean would otherwise carry a tr(Cov)/R floor that is
+    larger for the higher-variance estimator. The results are unbiased for the
+    target E[clip(reference)] and can therefore be negative. They satisfy
+    total = estimator + shared + cross exactly.
+
+    signal_squared and variance need no reference: they estimate
+    ||E[clip(estimate)]||^2 and tr Cov(clip(estimate)) from the Gram matrix.
+    """
+    def scale(squared_norm):
+        return np.minimum(1, threshold / np.maximum(np.sqrt(squared_norm), 1e-30))
+    gram = statistics["gram"]
+    first_first, second_second, first_second = statistics["references"]
+    squared_norms = np.diag(gram)
+    repeats = len(gram)
+    s, u, w = scale(squared_norms), scale(first_first), scale(second_second)
+    mean_mean = s @ gram @ s / repeats**2
+    mean_first, mean_second = s @ statistics["first"] / repeats, s @ statistics["second"] / repeats
+    scatter = np.sum(s**2 * squared_norms) - repeats * mean_mean
+    # Mean over r != s of <v_r - x, v_s - y> equals <mean - x, mean - y> - floor.
+    floor = scatter / (repeats * (repeats - 1))
+    estimator = mean_mean - w * mean_second - u * mean_first + u * w * first_second
+    return dict(mse=float(estimator + scatter / repeats),
+                total_bias_squared=float(mean_mean - mean_second - mean_first + first_second - floor),
+                estimator_bias_squared=float(estimator - floor),
+                shared_bias_squared=float((u - 1) * (w - 1) * first_second),
+                cross_term=float((w - 1) * (mean_second - u * first_second)
+                                 + (u - 1) * (mean_first - w * first_second)),
+                noise_floor=float(floor),
+                signal_squared=float(mean_mean - floor),
+                variance=float(scatter / (repeats - 1)),
+                rate=float((np.sqrt(squared_norms) > threshold).mean()))
+
+
+def clipping_metrics(estimates, references, threshold):
+    return clipping_metrics_from_statistics(clipping_statistics(estimates, references), threshold)
+
+
+def clipped_difference_squared(first, second, cross, threshold):
+    """Unbiased ||E[clip(a)] - E[clip(b)]||^2 for two estimators, without a reference.
+
+    first and second are the R x R Gram matrices of the two estimators and
+    cross[r, s] = <a_r, b_s>. Repeat r of both may share masks, so only
+    products between distinct repeats enter. This is the squared difference of
+    their estimator-dependent clipping bias vectors, since both share the
+    target. It can be negative.
+    """
+    def scale(gram):
+        return np.minimum(1, threshold / np.maximum(np.sqrt(np.diag(gram)), 1e-30))
+
+    def distinct(matrix, left, right):
+        scaled = left[:, None] * matrix * right[None, :]
+        return (scaled.sum() - np.trace(scaled)) / (len(matrix) * (len(matrix) - 1))
+
+    a, b = scale(first), scale(second)
+    return float(distinct(first, a, a) + distinct(second, b, b) - 2 * distinct(cross, a, b))
 
 
 def paired_interval(values, seed=991):
     values = np.asarray(values)
     ids = np.random.default_rng(seed).integers(0, len(values), size=(4000,len(values)))
     return [float(values.mean()), *np.quantile(values[ids].mean(1), [.025,.975]).tolist()]
+
+
+def median_interval(values, seed=991):
+    """Median with a record bootstrap interval; robust to the rare extreme gradient draws."""
+    values = np.asarray(values)
+    ids = np.random.default_rng(seed).integers(0, len(values), size=(4000,len(values)))
+    return [float(np.median(values)), *np.quantile(np.median(values[ids],axis=1), [.025,.975]).tolist()]
 
 
 def adapter_digest(parameters):

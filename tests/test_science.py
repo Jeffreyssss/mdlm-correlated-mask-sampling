@@ -3,7 +3,8 @@ import numpy as np
 import torch
 
 from src.privacy import RDPAccountant, account, calibrated_noise, poisson_indices, private_update
-from src.science import clip, clipping_metrics, masks, variance_terms, record_loss
+from src.science import (clip, clipped_difference_squared, clipping_metrics, masks, variance_terms,
+                         record_loss)
 from src.lora import LoRALinear
 
 
@@ -38,9 +39,61 @@ class ScienceTests(unittest.TestCase):
     def test_covariance_and_clipping(self):
         v = np.random.default_rng(9).normal(size=(10,4,5))
         self.assertAlmostEqual(variance_terms(v)["mean_variance"],v.mean(1).var(0,ddof=1).sum())
-        m=clipping_metrics(np.array([[3.,0.],[0.,2.]]),np.array([2.,0.]),1.)
+        reference=np.array([2.,0.])
+        m=clipping_metrics(np.array([[3.,0.],[0.,2.]]),(reference,reference),1.)
         self.assertAlmostEqual(m["mse"],1)
-        self.assertAlmostEqual(m["total_bias"]**2,m["estimator_bias"]**2+m["shared_bias"]**2+m["cross_term"])
+        self.assertAlmostEqual(m["shared_bias_squared"],1)
+
+    def test_squared_bias_matches_pairwise_definition(self):
+        rng=np.random.default_rng(4)
+        estimates=rng.normal(size=(6,5))*3
+        first,second=rng.normal(size=(2,5))*3
+        def clipped(x,c):
+            return x*min(1,c/np.linalg.norm(x))
+        for c in (.5,2.,6.,float("inf")):
+            v=[clipped(x,c) for x in estimates]
+            a,b=clipped(first,c),clipped(second,c)
+            pairs=[(r,s) for r in range(6) for s in range(6) if r!=s]
+            m=clipping_metrics(estimates,(first,second),c)
+            self.assertAlmostEqual(m["estimator_bias_squared"],np.mean([(v[r]-a)@(v[s]-b) for r,s in pairs]))
+            self.assertAlmostEqual(m["total_bias_squared"],np.mean([(v[r]-first)@(v[s]-second) for r,s in pairs]))
+            self.assertAlmostEqual(m["mse"],np.mean([(x-a)@(x-b) for x in v]))
+            self.assertAlmostEqual(m["total_bias_squared"],
+                                   m["estimator_bias_squared"]+m["shared_bias_squared"]+m["cross_term"])
+            self.assertAlmostEqual(m["rate"],np.mean([np.linalg.norm(x)>c for x in estimates]))
+            self.assertAlmostEqual(m["signal_squared"],np.mean([v[r]@v[s] for r,s in pairs]))
+            self.assertAlmostEqual(m["variance"],np.var(v,axis=0,ddof=1).sum())
+
+    def test_expected_difference_uses_distinct_repeats(self):
+        rng=np.random.default_rng(5)
+        shared=rng.normal(size=(7,4))
+        a,b=shared+rng.normal(size=(7,4)),2*shared+rng.normal(size=(7,4))
+        def clipped(x,c):
+            return x*min(1,c/np.linalg.norm(x))
+        pairs=[(r,s) for r in range(7) for s in range(7) if r!=s]
+        for c in (.5,2.,float("inf")):
+            u,v=[clipped(x,c) for x in a],[clipped(x,c) for x in b]
+            self.assertAlmostEqual(clipped_difference_squared(a@a.T,b@b.T,a@b.T,c),
+                                   np.mean([(u[r]-v[r])@(u[s]-v[s]) for r,s in pairs]))
+        # Estimators with one expectation differ by zero on average despite sharing draws per repeat.
+        values=[]
+        for _ in range(2000):
+            shared=rng.normal(size=(8,3))
+            a,b=1+shared+rng.normal(size=(8,3)),1+shared+rng.normal(size=(8,3))*2
+            values.append(clipped_difference_squared(a@a.T,b@b.T,a@b.T,float("inf")))
+        self.assertLess(abs(np.mean(values)),4*np.std(values)/np.sqrt(len(values)))
+
+    def test_squared_bias_has_no_monte_carlo_floor(self):
+        # Unbiased estimators and noisy references: the true bias is exactly zero without clipping.
+        rng=np.random.default_rng(5)
+        truth=rng.normal(size=50)
+        for spread in (1.,3.):
+            trials=[clipping_metrics(truth+rng.normal(size=(8,50))*spread,
+                                     truth+rng.normal(size=(2,50))*.5,float("inf")) for _ in range(2000)]
+            floor=np.mean([m["noise_floor"] for m in trials])
+            self.assertAlmostEqual(floor/(50*spread**2/8),1,delta=.05)
+            for key in ("estimator_bias_squared","total_bias_squared"):
+                self.assertLess(abs(np.mean([m[key] for m in trials])),.05*floor)
 
     def test_accountant_restore_and_recalibration(self):
         for q in (.125,.5):
