@@ -40,9 +40,8 @@
    for target epsilon when q changes. Compare observed gradient counts with
    expected counts and measure wall time by model updates.
 5. Test the full threshold grid on public validation before evaluating
-   selected checkpoints on the held-out set. Example absolute cutoffs are
-   0.05, 0.1, 0.25, 0.5, and 1.0, calibrated to cover heavy through light clipping
-   at the selected training scale. Verify coverage using the observed
+   selected checkpoints on the held-out set. The Part 3 runs used absolute
+   cutoffs of 0.05, 0.125, and 0.25. Verify coverage using the observed
    fraction clipped. Keep the unclipped gradient-analysis baseline.
 
 ## Formal Part 1/2 outcome
@@ -100,6 +99,56 @@ independent variance.
 
 `results/` is not tracked. The tables come from `experiments.thresholds` and
 `experiments.report --estimation` on each run directory.
+
+## Formal Part 3 outcome
+
+- The intermediate runs compared all seven methods at 0.25 for 100 updates
+  and checked the two K=4 samplers at 0.05 and 0.125. For K=4 the three
+  thresholds clipped roughly 96%, 15%, and 2% of sampled records, respectively.
+  This grid already spanned heavy to light clipping in the K=4 pilot, so
+  the formal runs kept 0.25 as the upper end.
+- The formal comparison used 17 runs with seed 42 and 1,000 updates per run.
+  The four private MDLM methods and private GPT-2 each used all three
+  thresholds. Each model family had one non-private baseline.
+  The DP runs targeted epsilon 6 at delta 1e-5. The compute-matched K=1
+  method used an expected batch of 128 instead of 32 and recalibrated noise
+  at the higher sampling rate.
+- Of the three tested thresholds, 0.25 gave the lowest final public validation
+  loss for all five DP methods. The primary held-out evaluation used those
+  five checkpoints and both non-private baselines. A subsequent exploratory
+  sensitivity analysis evaluated the remaining ten checkpoints at 0.05
+  and 0.125. The primary threshold remained the one selected on validation.
+
+**Primary held-out results.** DP gap is the loss difference from the
+non-private baseline in the same model family. MDLM reports SUBS loss,
+which upper-bounds NLL. GPT-2 reports next-token NLL.
+
+| Method | Selected clip | Held-out loss | DP gap | Achieved ε | Gradient evaluations | Training time (min) |
+|---|---:|---:|---:|---:|---:|---:|
+| MDLM K=4 correlated | 0.25 | 5.005568 | 0.001475 | 5.999414 | 127,236 | 58.2 |
+| MDLM K=4 independent | 0.25 | 5.005591 | 0.001498 | 5.999414 | 127,236 | 58.3 |
+| MDLM K=1 | 0.25 | 5.006693 | 0.002600 | 5.999414 | 31,809 | 27.7 |
+| MDLM compute-matched K=1 | 0.25 | 5.006600 | 0.002507 | 5.999755 | 127,514 | 89.5 |
+| MDLM non-private | — | 5.004093 | — | — | 31,809 | 28.1 |
+| GPT-2 DP | 0.25 | 4.070655 | 0.000026 | 5.999414 | 31,809 | 18.1 |
+| GPT-2 non-private | — | 4.070629 | — | — | 31,809 | 18.0 |
+
+**Clipping sensitivity.** Each cell shows held-out loss and the fraction of
+sampled records clipped during training.
+
+| Method | Clip 0.05 | Clip 0.125 | Clip 0.25 |
+|---|---:|---:|---:|
+| MDLM K=4 correlated | 5.010315 (97.19%) | 5.006599 (17.70%) | 5.005568 (3.60%) |
+| MDLM K=4 independent | 5.010406 (97.46%) | 5.006650 (18.22%) | 5.005591 (3.83%) |
+| MDLM K=1 | 5.011736 (97.78%) | 5.008856 (54.92%) | 5.006693 (12.18%) |
+| MDLM compute-matched K=1 | 5.011732 (97.82%) | 5.008816 (54.90%) | 5.006600 (12.00%) |
+| GPT-2 DP | 4.072531 (100.00%) | 4.071436 (99.49%) | 4.070655 (2.75%) |
+
+Both K=4 methods had lower held-out loss than both K=1 methods at all three
+thresholds. The correlated sampler had lower loss than the independent
+sampler by 0.000091, 0.000051, and 0.000023 at 0.05, 0.125, and 0.25,
+respectively. These differences were small, and their stability across seeds
+remains untested.
 
 ## Outputs and interpretation
 

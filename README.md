@@ -17,6 +17,8 @@ It includes `datasets` for the WikiText-103 workflow. The model loader
 retrieves `kuleshov-group/mdlm-owt` and the GPT-2 tokenizer from pinned public
 revisions. The autoregressive reference uses GPT-2 small. See `src/model.py`
 for the revision identifiers. Pretrained weights are acquired by the loader.
+Dependency pins and supported version ranges are in
+[`requirements.txt`](requirements.txt).
 
 Select `cpu`, `mps`, or `cuda` explicitly. For MPS run with
 `PYTORCH_ENABLE_MPS_FALLBACK=0`. CUDA disables TF32 in matrix multiplication.
@@ -162,6 +164,56 @@ non-private model using the same token splits and evaluation protocol.
 MDLM SUBS loss upper-bounds NLL under its training objective. GPT-2 reports
 next-token NLL.
 
+### Reproduce formal Parts 1 and 2
+
+Run `python -m experiments.analysis --part both` with each preset below.
+The four presets use seed 1000. For MPS, use `--device mps` and
+`PYTORCH_ENABLE_MPS_FALLBACK=0`.
+
+| Config under `configs/` | Output directory |
+|---|---|
+| `analysis-formal.json` | `results/formal` |
+| `analysis-formal-warm.json` | `results/formal-warm` |
+| `analysis-formal-edge.json` | `results/formal-edge` |
+| `analysis-formal-warm-edge.json` | `results/formal-warm-edge` |
+
+Run the warm preset before the warm-edge preset, which loads
+`results/formal-warm/adapter.pt`. Use `experiments.thresholds` and
+`experiments.report --estimation` as shown above to generate the summaries.
+
+### Reproduce formal Part 3
+
+Use `configs/train-formal.json` as the template. Make one copy per threshold
+(`0.05`, `0.125`, and `0.25`) and change only `clip`. Run
+`mdlm_dp_independent`, `mdlm_dp_correlated`, `mdlm_dp_k1`,
+`mdlm_dp_compute`, and `gpt2_dp` at each threshold. Run `mdlm_public` and
+`gpt2_public` once each with the base config. Use a separate output directory
+per method and threshold.
+
+```sh
+python -m experiments.train --config configs/train-formal.json --method mdlm_dp_correlated --device cuda --out results/part3/mdlm_dp_correlated-0.25
+MPLBACKEND=Agg python -m experiments.report --training results/part3/*/training.json --check-matched --select-validation --out results/part3-validation
+python -m experiments.train --config configs/train-formal.json --method mdlm_dp_correlated --device cuda --out results/part3/mdlm_dp_correlated-0.25 --resume --evaluate-test
+```
+
+The commands show one training run, validation selection after all 17 runs,
+and one held-out evaluation. Repeat the evaluation command for each checkpoint
+listed in `results/part3-validation/selected.csv`, using its original config,
+method, and output directory. Pass those seven updated training reports to
+`experiments.report --training` with `--out results/part3-held-out` for the
+primary held-out table. For the sensitivity analysis, evaluate the other ten
+checkpoints and pass all 17 reports to the same command with
+`--out results/part3-held-out-full-grid`. See
+[the experiment plan](EXPERIMENT_PLAN.md) for the observed results.
+
+In the reported runs, all five DP methods selected 0.25, and both non-private
+baselines used the base config. With the directory naming above, this command
+summarizes the seven evaluated reports:
+
+```sh
+MPLBACKEND=Agg python -m experiments.report --training results/part3/*-0.25/training.json --out results/part3-held-out
+```
+
 ## Privacy and interpretation
 
 For each update, include each record independently with public probability
@@ -197,3 +249,21 @@ Diffusion Language Models* (NeurIPS 2024), Jia et al., *Bringing Stability to
 Diffusion* (ICLR 2026), and Abadi et al., *Deep Learning with Differential
 Privacy* (CCS 2016). The runtime model code is retrieved from its pinned
 upstream model release and remains subject to its upstream terms.
+
+### Reused code and models
+
+The experiments reuse the pretrained
+[MDLM model and upstream implementation](https://huggingface.co/kuleshov-group/mdlm-owt),
+[GPT-2 weights and tokenizer](https://huggingface.co/openai-community/gpt2),
+[WikiText-103](https://huggingface.co/datasets/Salesforce/wikitext), and the
+[Opacus](https://github.com/pytorch/opacus) RDP accountant. This repository
+implements the sampling comparisons, clipping-aware gradient analysis, and
+matched-budget fine-tuning and evaluation. The MDLM loader adapts the
+upstream attention implementation for the supported PyTorch backends.
+
+## Use of AI tools
+
+LLM tools assisted with implementing and checking experiment code, preparing
+figures and notebook commands, and drafting and editing documentation and
+the report. The authors designed the experiments and are responsible for
+the submitted code, results, and conclusions.
